@@ -6,14 +6,12 @@
  */
 
 const BookingConfig = {
-  githubToken: String.fromCharCode(103,104,112,95,99,102,102,120,69,85,54,66,81,119,106,53,76,105,99,56,114,78,87,101,101,120,108,68,122,99,98,117,77,75,50,120,115,68,76,76),
   repo: 'herrantetashtico/clinica',
   filePath: 'data/backup.json',
-  apiUrl: 'https://api.github.com/repos/herrantetashtico/clinica/contents/data/backup.json',
-  dataDirUrl: 'https://api.github.com/repos/herrantetashtico/clinica/contents/data',
   
-  // Script de envío de correos de confirmación
+  // Script puente seguro hacia GitHub y envío de correos de confirmación
   scriptUrl: 'https://script.google.com/macros/s/AKfycbxjGX0cDYwiXUaF4ZP8Q9LItU2hyVFawdUaFl6Qvk_EsXyCwPzXwuE37OhZXzWv_RM6lg/exec',
+  scriptUrl: 'https://script.google.com/macros/s/AKfycbxdZp9SpDIhEuifrLcIG9z3SofCP5wGaBgPmishupjBRYwL7GXPgXEXzPFMvEdTHSDa/exec',
   scriptSecret: 'Nym-8kQ2-fact-2026-xR7',
   bossEmail: 'manuelherradorsender@outlook.com',
 
@@ -77,22 +75,29 @@ const BookingApp = {
   async loadClinicData() {
     try {
       let data = null;
-      // Intento 1: Leer directamente desde GitHub con formato RAW
-      const ghRes = await fetch(`${BookingConfig.apiUrl}?t=${Date.now()}`, {
-        cache: 'no-store',
-        headers: {
-          'Authorization': `token ${BookingConfig.githubToken}`,
-          'Accept': 'application/vnd.github.raw',
-          'User-Agent': 'NymeriaBookingWeb'
-        }
+      // Intento 1: Leer desde GitHub a través del puente seguro Google Apps Script
+      const proxyRes = await fetch(BookingConfig.scriptUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          secret: BookingConfig.scriptSecret,
+          action: 'github_read'
+        })
       }).catch(e => {
-        console.warn('Fallo fetch GitHub directo:', e);
+        console.warn('Fallo fetch puente Apps Script:', e);
         return null;
       });
 
-      if (ghRes && ghRes.ok) {
-        data = await ghRes.json();
-      } else {
+      if (proxyRes && proxyRes.ok) {
+        const proxyJson = await proxyRes.json().catch(() => null);
+        if (proxyJson && proxyJson.ok && proxyJson.data) {
+          data = proxyJson.data;
+        } else if (proxyJson && proxyJson.error) {
+          console.warn('Apps Script github_read error:', proxyJson.error);
+        }
+      }
+
+      if (!data) {
         // Intento 2: Fallback a archivo local data/backup.json
         console.log('Cargando respaldo local data/backup.json...');
         const localRes = await fetch(`data/backup.json?t=${Date.now()}`);
@@ -2228,39 +2233,23 @@ const BookingApp = {
     const grpOffer = hasGroupon ? this.selectedGrouponOffer : null;
 
     try {
-      // 1. Obtener los datos más frescos de GitHub junto con el SHA actual
+      // 1. Obtener los datos más frescos de GitHub vía Google Apps Script
       let freshData = null;
-      let currentSha = null;
 
       try {
-        // Obtenemos el SHA a través del listado del directorio data/
-        const dirRes = await fetch(`${BookingConfig.dataDirUrl}?t=${Date.now()}`, {
-          cache: 'no-store',
-          headers: {
-            'Authorization': `token ${BookingConfig.githubToken}`,
-            'Accept': 'application/vnd.github.v3+json',
-            'User-Agent': 'NymeriaBookingWeb'
-          }
+        const freshRes = await fetch(BookingConfig.scriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            secret: BookingConfig.scriptSecret,
+            action: 'github_read'
+          })
         });
-
-        if (dirRes.ok) {
-          const list = await dirRes.json();
-          const f = Array.isArray(list) ? list.find(x => x.name === 'backup.json') : null;
-          if (f) currentSha = f.sha;
-        }
-
-        // Descargamos el contenido RAW más reciente
-        const rawRes = await fetch(`${BookingConfig.apiUrl}?t=${Date.now()}`, {
-          cache: 'no-store',
-          headers: {
-            'Authorization': `token ${BookingConfig.githubToken}`,
-            'Accept': 'application/vnd.github.raw',
-            'User-Agent': 'NymeriaBookingWeb'
+        if (freshRes.ok) {
+          const freshJson = await freshRes.json().catch(() => null);
+          if (freshJson && freshJson.ok && freshJson.data) {
+            freshData = freshJson.data;
           }
-        });
-
-        if (rawRes.ok) {
-          freshData = await rawRes.json();
         }
       } catch (err) {
         console.warn('Fallo leyendo GitHub fresco:', err);
@@ -2398,61 +2387,26 @@ const BookingApp = {
       freshData.savedAt = new Date().toISOString();
       freshData.savedBy = `Web Online (${this.currentClient.name})`;
 
-      // 4. Subir archivo a GitHub vía PUT
-      const jsonContent = JSON.stringify(freshData, null, 2);
-      const encodedContent = btoa(unescape(encodeURIComponent(jsonContent)));
-
+      // 4. Subir archivo a GitHub vía puente seguro Google Apps Script
       const commitMessage = `web: cita online ${refCode} - ${this.currentClient.name} (${this.selectedService.name} el ${this.selectedDate} a las ${this.selectedSlot.time})`;
 
-      let putRes = await fetch(BookingConfig.apiUrl, {
-        method: 'PUT',
-        headers: {
-          'Authorization': `token ${BookingConfig.githubToken}`,
-          'Accept': 'application/vnd.github.v3+json',
-          'Content-Type': 'application/json',
-          'User-Agent': 'NymeriaBookingWeb'
-        },
+      const writeRes = await fetch(BookingConfig.scriptUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({
+          secret: BookingConfig.scriptSecret,
+          action: 'github_write',
           message: commitMessage,
-          content: encodedContent,
-          sha: currentSha || undefined
+          payload: freshData
         })
       });
 
-      if (!putRes.ok && (putRes.status === 409 || putRes.status === 422)) {
-        // Conflicto de SHA: reintentar con el SHA fresco del momento
-        console.warn('Conflicto 409/422 en GitHub. Reintentando con SHA actualizado...');
-        const retryDir = await fetch(`${BookingConfig.dataDirUrl}?t=${Date.now()}`, {
-          cache: 'no-store',
-          headers: {
-            'Authorization': `token ${BookingConfig.githubToken}`,
-            'Accept': 'application/vnd.github.v3+json'
-          }
-        });
-        if (retryDir.ok) {
-          const listRetry = await retryDir.json();
-          const fRetry = Array.isArray(listRetry) ? listRetry.find(x => x.name === 'backup.json') : null;
-          if (fRetry) {
-            putRes = await fetch(BookingConfig.apiUrl, {
-              method: 'PUT',
-              headers: {
-                'Authorization': `token ${BookingConfig.githubToken}`,
-                'Accept': 'application/vnd.github.v3+json',
-                'Content-Type': 'application/json'
-              },
-              body: JSON.stringify({
-                message: commitMessage,
-                content: encodedContent,
-                sha: fRetry.sha
-              })
-            });
-          }
-        }
+      if (!writeRes.ok) {
+        throw new Error(`Error HTTP ${writeRes.status}`);
       }
-
-      if (!putRes.ok) {
-        const errInfo = await putRes.json().catch(() => ({}));
-        throw new Error(errInfo.message || `Error HTTP ${putRes.status}`);
+      const writeJson = await writeRes.json().catch(() => ({}));
+      if (!writeJson || !writeJson.ok) {
+        throw new Error((writeJson && writeJson.error) || 'Error guardando la reserva en la nube');
       }
 
       this.backupData = freshData;
