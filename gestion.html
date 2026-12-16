@@ -8142,7 +8142,9 @@ window.NYMERIA_LOGO_BASE64 = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD
  * Archivo principal: app.js
  */
 
-const DEFAULT_GITHUB_TOKEN = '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';
+const DEFAULT_CLOUD_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxdZp9SpDIhEuifrLcIG9z3SofCP5wGaBgPmishupjBRYwL7GXPgXEXzPFMvEdTHSDa/exec';
+const LEGACY_CLOUD_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxjGX0cDYwiXUaF4ZP8Q9LItU2hyVFawdUaFl6Qvk_EsXyCwPzXwuE37OhZXzWv_RM6lg/exec';
+const DEFAULT_CLOUD_SCRIPT_SECRET = 'Nym-8kQ2-fact-2026-xR7';
 
 const AppState = {
   // Recepcionistas reales (vaciadas para pruebas de restauración)
@@ -8809,7 +8811,7 @@ const AppState = {
     address: 'Calle Venezuela, 38, Valencia 46007',
     phone: '643 304 897',
     bossEmail: '', // [Editable por el jefe en Panel del Jefe]
-    scriptUrl: 'https://script.google.com/macros/s/AKfycbxjGX0cDYwiXUaF4ZP8Q9LItU2hyVFawdUaFl6Qvk_EsXyCwPzXwuE37OhZXzWv_RM6lg/exec',
+    scriptUrl: DEFAULT_CLOUD_SCRIPT_URL,
     scriptSecret: 'Nym-8kQ2-fact-2026-xR7',
     invoicePrefix: 'FAC-2026-',
     nextInvoiceNum: 1
@@ -9006,6 +9008,9 @@ function loadFromLocalStorage() {
     if (savedBilling) {
       try {
         AppState.billingConfig = { ...AppState.billingConfig, ...JSON.parse(savedBilling) };
+        if (!AppState.billingConfig.scriptUrl || AppState.billingConfig.scriptUrl === LEGACY_CLOUD_SCRIPT_URL) {
+          AppState.billingConfig.scriptUrl = DEFAULT_CLOUD_SCRIPT_URL;
+        }
       } catch (e) {
         console.error('Error cargando nymeria_billing_config:', e);
       }
@@ -15442,7 +15447,7 @@ const App = {
       invoicePrefix: (elPrefix && elPrefix.value.trim()) || 'FAC-2026-',
       nextInvoiceNum: (elNext && parseInt(elNext.value, 10) > 0) ? parseInt(elNext.value, 10) : 1,
       bossEmail: (elEmail && elEmail.value.trim()) || '',
-      scriptUrl: (elUrl && elUrl.value.trim()) || 'https://script.google.com/macros/s/AKfycbxjGX0cDYwiXUaF4ZP8Q9LItU2hyVFawdUaFl6Qvk_EsXyCwPzXwuE37OhZXzWv_RM6lg/exec',
+      scriptUrl: (elUrl && elUrl.value.trim()) || DEFAULT_CLOUD_SCRIPT_URL,
       scriptSecret: (elSecret && elSecret.value.trim()) || 'Nym-8kQ2-fact-2026-xR7'
     };
 
@@ -16400,6 +16405,96 @@ const App = {
     this.initIcons();
   },
 
+  getCloudScriptConfig() {
+    const cfg = AppState.billingConfig || {};
+    const rawUrl = cfg.scriptUrl ? cfg.scriptUrl.trim() : '';
+    const url = (!rawUrl || rawUrl === LEGACY_CLOUD_SCRIPT_URL) ? DEFAULT_CLOUD_SCRIPT_URL : rawUrl;
+    return {
+      url,
+      secret: (cfg.scriptSecret && cfg.scriptSecret.trim()) || DEFAULT_CLOUD_SCRIPT_SECRET
+    };
+  },
+
+  async cloudReadBackup() {
+    const localToken = localStorage.getItem('nymeria_gh_token');
+    if (localToken && localToken.trim()) {
+      const apiRes = await fetch(`https://api.github.com/repos/herrantetashtico/clinica/contents/data/backup.json?t=${Date.now()}`, {
+        cache: 'no-store',
+        headers: {
+          'Authorization': `token ${localToken.trim()}`,
+          'Accept': 'application/vnd.github.raw'
+        }
+      });
+      if (apiRes.ok) {
+        return JSON.parse(await apiRes.text());
+      }
+    }
+
+    const { url, secret } = this.getCloudScriptConfig();
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ secret, action: 'github_read' })
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = await res.json();
+    if (!json || !json.ok || !json.data) {
+      throw new Error((json && json.error) || 'No se pudo leer la copia desde la nube');
+    }
+    return json.data;
+  },
+
+  async cloudWriteBackup(payload, message) {
+    const localToken = localStorage.getItem('nymeria_gh_token');
+    if (localToken && localToken.trim()) {
+      const token = localToken.trim();
+      const apiUrl = 'https://api.github.com/repos/herrantetashtico/clinica/contents/data/backup.json';
+      const getSha = async () => {
+        try {
+          const getRes = await fetch('https://api.github.com/repos/herrantetashtico/clinica/contents/data?t=' + Date.now(), {
+            cache: 'no-store',
+            headers: { 'Authorization': `token ${token}`, 'Accept': 'application/vnd.github.v3+json' }
+          });
+          if (getRes.ok) {
+            const list = await getRes.json();
+            const f = Array.isArray(list) ? list.find(x => x.name === 'backup.json') : null;
+            return f ? f.sha : null;
+          }
+        } catch (_) {}
+        return null;
+      };
+      const putFile = async (sha) => {
+        const contentStr = unescape(encodeURIComponent(JSON.stringify(payload, null, 2)));
+        const body = { message, content: btoa(contentStr) };
+        if (sha) body.sha = sha;
+        return fetch(apiUrl, {
+          method: 'PUT',
+          headers: { 'Authorization': `token ${token}`, 'Accept': 'application/vnd.github.v3+json', 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+      };
+      let putRes = await putFile(await getSha());
+      if (putRes.status === 409 || putRes.status === 422) {
+        await new Promise(r => setTimeout(r, 1000));
+        putRes = await putFile(await getSha());
+      }
+      if (putRes.ok) return { ok: true };
+    }
+
+    const { url, secret } = this.getCloudScriptConfig();
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ secret, action: 'github_write', message, payload })
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = await res.json();
+    if (!json || !json.ok) {
+      throw new Error((json && json.error) || 'Error al guardar en GitHub vía Apps Script');
+    }
+    return json;
+  },
+
   async quickSaveToGitHub(options = {}) {
     // Si se pulsa a mano (o viene del onclick con un evento), es guardado manual
     const silent = !!(options && options.silent === true);
@@ -16426,62 +16521,10 @@ const App = {
     if (btn) btn.classList.add('saving');
     setBtn('loader', silent ? 'Autoguardando...' : 'Guardando...', true);
 
-    const apiUrl = 'https://api.github.com/repos/herrantetashtico/clinica/contents/data/backup.json';
-    const token = localStorage.getItem('nymeria_gh_token') || DEFAULT_GITHUB_TOKEN;
-
-    const getSha = async () => {
-      try {
-        // Se lee el listado de la carpeta data/ (devuelve el SHA aunque el archivo pese más de 1 MB)
-        const getRes = await fetch('https://api.github.com/repos/herrantetashtico/clinica/contents/data?t=' + Date.now(), {
-          cache: 'no-store',
-          headers: {
-            'Authorization': `token ${token}`,
-            'Accept': 'application/vnd.github.v3+json'
-          }
-        });
-        if (getRes.ok) {
-          const list = await getRes.json();
-          const f = Array.isArray(list) ? list.find(x => x.name === 'backup.json') : null;
-          return f ? f.sha : null;
-        }
-      } catch (e) {
-        console.warn('No se pudo obtener SHA previo:', e);
-      }
-      return null;
-    };
-
-    const putFile = async (sha) => {
-      const payload = this.getBackupPayload();
-      const contentStr = unescape(encodeURIComponent(JSON.stringify(payload, null, 2)));
-      const body = {
-        message: `backup: ${silent ? 'autoguardado' : 'sincronización rápida'} (${new Date().toLocaleString('es-ES')})`,
-        content: btoa(contentStr)
-      };
-      if (sha) body.sha = sha;
-      return fetch(apiUrl, {
-        method: 'PUT',
-        headers: {
-          'Authorization': `token ${token}`,
-          'Accept': 'application/vnd.github.v3+json',
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(body)
-      });
-    };
-
     try {
-      let putRes = await putFile(await getSha());
-
-      // Conflicto de versión (guardados muy seguidos): reintentar una vez con SHA fresco
-      if (putRes.status === 409 || putRes.status === 422) {
-        await new Promise(r => setTimeout(r, 1000));
-        putRes = await putFile(await getSha());
-      }
-
-      if (!putRes.ok) {
-        const errJson = await putRes.json().catch(() => ({}));
-        throw new Error(errJson.message || `Error HTTP ${putRes.status}`);
-      }
+      const payload = this.getBackupPayload();
+      const msg = `backup: ${silent ? 'autoguardado' : 'sincronización rápida'} (${new Date().toLocaleString('es-ES')})`;
+      await this.cloudWriteBackup(payload, msg);
 
       const nowFormatted = new Date().toLocaleString('es-ES');
       localStorage.setItem('nymeria_last_backup_date', nowFormatted);
@@ -16560,55 +16603,19 @@ const App = {
   },
 
   async saveBackupToGitHub() {
-    const token = localStorage.getItem('nymeria_gh_token') || DEFAULT_GITHUB_TOKEN;
     const feedback = document.getElementById('bk-save-feedback');
-
     const payload = this.getBackupPayload();
 
     if (feedback) {
       feedback.className = 'backup-feedback-box mt-3';
       feedback.classList.remove('hidden');
-      feedback.innerHTML = `<i data-lucide="loader" class="spin"></i> Conectando con GitHub y subiendo data/backup.json...`;
+      feedback.innerHTML = `<i data-lucide="loader" class="spin"></i> Conectando con la nube y subiendo data/backup.json...`;
       this.initIcons();
     }
 
     try {
-      // 1. Obtener SHA del archivo si ya existe en GitHub
-      const getRes = await fetch('https://api.github.com/repos/herrantetashtico/clinica/contents/data/backup.json', {
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Accept': 'application/vnd.github.v3+json'
-        }
-      });
-
-      let sha = null;
-      if (getRes.ok) {
-        const fileInfo = await getRes.json();
-        sha = fileInfo.sha;
-      }
-
-      // 2. Subir archivo a GitHub vía PUT
-      const jsonString = JSON.stringify(payload, null, 2);
-      const encodedContent = btoa(unescape(encodeURIComponent(jsonString)));
-
-      const putRes = await fetch('https://api.github.com/repos/herrantetashtico/clinica/contents/data/backup.json', {
-        method: 'PUT',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Accept': 'application/vnd.github.v3+json',
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          message: `backup: actualización de clientes y citas - ${new Date().toLocaleString('es-ES')}`,
-          content: encodedContent,
-          sha: sha || undefined
-        })
-      });
-
-      if (!putRes.ok) {
-        const errJson = await putRes.json();
-        throw new Error(errJson.message || 'Error en la respuesta de GitHub');
-      }
+      const msg = `backup: actualización de clientes y citas - ${new Date().toLocaleString('es-ES')}`;
+      await this.cloudWriteBackup(payload, msg);
 
       const dateStr = new Date().toLocaleString('es-ES');
       localStorage.setItem('nymeria_last_backup_date', dateStr);
@@ -16635,7 +16642,6 @@ const App = {
 
   async loadBackupFromGitHub() {
     const previewBox = document.getElementById('bk-load-preview');
-    const token = localStorage.getItem('nymeria_gh_token') || DEFAULT_GITHUB_TOKEN;
 
     if (previewBox) {
       previewBox.classList.remove('hidden');
@@ -16644,26 +16650,7 @@ const App = {
     }
 
     try {
-      let data = null;
-
-      // Repositorio privado: leer siempre con token usando el formato "raw"
-      // (soporta archivos de hasta 100 MB, a diferencia del JSON base64 limitado a 1 MB)
-      const apiRes = await fetch(`https://api.github.com/repos/herrantetashtico/clinica/contents/data/backup.json?t=${Date.now()}`, {
-        cache: 'no-store',
-        headers: {
-          'Authorization': `token ${token}`,
-          'Accept': 'application/vnd.github.raw'
-        }
-      });
-
-      if (apiRes.ok) {
-        const rawText = await apiRes.text();
-        data = JSON.parse(rawText);
-      } else if (apiRes.status === 401 || apiRes.status === 403) {
-        throw new Error('Token de GitHub sin permisos o caducado. Revise el token en la configuración de copia de seguridad.');
-      } else if (apiRes.status === 404) {
-        throw new Error('No existe todavía data/backup.json en el repositorio (o el token no tiene acceso al repositorio privado).');
-      }
+      const data = await this.cloudReadBackup();
 
       if (!data || !data.clients || !data.appointments) {
         throw new Error('No se pudo encontrar un archivo de copia válido en data/backup.json');
@@ -16770,7 +16757,12 @@ const App = {
     if (data.defaultSchedules) AppState.defaultSchedules = data.defaultSchedules;
     if (data.blockedDates) AppState.blockedDates = data.blockedDates;
     if (data.expenses && Array.isArray(data.expenses)) AppState.expenses = data.expenses;
-    if (data.billingConfig) AppState.billingConfig = data.billingConfig;
+    if (data.billingConfig) {
+      AppState.billingConfig = data.billingConfig;
+      if (!AppState.billingConfig.scriptUrl || AppState.billingConfig.scriptUrl === LEGACY_CLOUD_SCRIPT_URL) {
+        AppState.billingConfig.scriptUrl = DEFAULT_CLOUD_SCRIPT_URL;
+      }
+    }
 
     saveToLocalStorage();
     this.renderAll();
@@ -16849,23 +16841,8 @@ const App = {
     if (syncDot) syncDot.classList.add('syncing');
     if (syncIcon) syncIcon.classList.add('spin');
 
-    const token = localStorage.getItem('nymeria_gh_token') || DEFAULT_GITHUB_TOKEN;
-
     try {
-      const res = await fetch(`https://api.github.com/repos/herrantetashtico/clinica/contents/data/backup.json?t=${Date.now()}`, {
-        cache: 'no-store',
-        headers: {
-          'Authorization': `token ${token}`,
-          'Accept': 'application/vnd.github.raw',
-          'User-Agent': 'NymeriaAppManagement'
-        }
-      });
-
-      if (!res.ok) {
-        throw new Error(`GitHub HTTP ${res.status}`);
-      }
-
-      const remoteData = await res.json();
+      const remoteData = await this.cloudReadBackup();
       if (!remoteData || !Array.isArray(remoteData.appointments) || !Array.isArray(remoteData.clients)) {
         throw new Error('Estructura de datos no válida en GitHub');
       }
